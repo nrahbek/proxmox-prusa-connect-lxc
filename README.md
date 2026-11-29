@@ -50,18 +50,7 @@ You only need it again if:
 - you closed the terminal before entering the code in the wizard
 - the container or the service restarted before you finished the wizard – every restart prints a **new** code, so the one shown by the installer no longer works
 
-Show the current code – run on the Proxmox host as root (via SSH):
-
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/dzeykop/proxmox-prusa-connect-lxc/main/prusa-connect-code.sh)"
-```
-
-What it does:
-
-1. Lists all LXC containers with number, name and status
-2. Recommends the container whose name contains *prusa*, *connect* or *local* – just press **Enter** to confirm
-3. Shows the web address and the current setup code in **green**
-4. If the wizard is already finished, it tells you that no code is needed; if the container or the service is not running, it tells you how to start it
+Show the current code with the [tools script](#tools-updates-and-setup-code) – choose **Show setup code** in the menu.
 
 ### Open a shell in the container
 
@@ -69,27 +58,37 @@ What it does:
 pct enter <CTID>
 ```
 
-## Updates
+## Tools: updates and setup code
 
-Prusa Connect Local is still beta (0.x) – configuration and API may change. Use the update script – it never installs anything without your confirmation.
-
-Run on the Proxmox host as root (via SSH):
+One script for everyday tasks. Run on the Proxmox host as root (via SSH):
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/dzeykop/proxmox-prusa-connect-lxc/main/prusa-connect-update.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/dzeykop/proxmox-prusa-connect-lxc/main/prusa-connect-tools.sh)"
 ```
 
-What it does:
+A menu at the start lets you choose:
 
-1. Finds the running Prusa Connect container (asks if there are several)
-2. Shows the installed and the newest version – stops if you are up to date
-3. Asks before installing and links the release notes
-4. Takes a snapshot `pre_update_YYYYMMDD_HHMM` (snapshots need e.g. `local-lvm` or ZFS; without snapshot support it asks whether to continue with a file backup only)
-5. Replaces the program, restarts the service and checks `/api/v1/health`
-6. **Rolls back automatically** if anything fails
-7. After a successful update: offers to delete snapshots from *earlier* updates – the snapshot of this update is kept
+- **Check for updates**
+- **Show setup code**
+
+Both list all LXC containers with number, name and status and recommend the Prusa Connect container (name contains *prusa*, *connect* or *local*) – just press **Enter** to confirm. While the script works, a spinner with elapsed seconds shows that it is still running.
+
+### Check for updates
+
+Prusa Connect Local is still beta (0.x) – configuration and API may change. The script never installs anything without your confirmation.
+
+1. Shows the installed and the newest version – stops if you are up to date
+2. Asks before installing and links the release notes
+3. Takes a snapshot `pre_update_YYYYMMDD_HHMM` (snapshots need e.g. `local-lvm` or ZFS; without snapshot support it asks whether to continue with a file backup only)
+4. Replaces the program, restarts the service and checks `/api/v1/health`
+5. **Rolls back automatically** if anything fails
+6. After a successful update: offers to delete snapshots from *earlier* updates – the snapshot of this update is kept
 
 > A snapshot is not a backup – it lives on the same disk as the container.
+
+### Show setup code
+
+Shows the web address and the current setup code in **green**. If the wizard is already finished, it tells you that no code is needed; if the container or the service is not running, it tells you how to start it.
 
 ## Troubleshooting
 
@@ -99,22 +98,15 @@ What it does:
 | `Checksum mismatch` | The download is damaged – run the command again; nothing was installed |
 | `Container has no network/DNS` | Check bridge, DHCP or static IP settings |
 | `[ROLLBACK] ... removing unfinished container` | Installation failed; the half-created container was removed |
-| `Setup code: not found` | Run the `journalctl` command above |
+| `Setup code: not found` | Run the tools script and choose *Show setup code* |
 
 ## Changelog
 
-**Setup code script (prusa-connect-code.sh)**
+**Tools script (prusa-connect-tools.sh)**
 
 | Version | Changes |
 |---------|---------|
-| 1.0.1   | Visible progress: spinner with elapsed seconds while reading containers ("Reading container 2/5 (ID 104) ... 3s") and during every check |
-| 1.0.0   | First release: container menu with recommendation, setup code in green |
-
-**Update script (prusa-connect-update.sh)**
-
-| Version | Changes |
-|---------|---------|
-| 1.0.0   | First release: version check, snapshot, update, health check, automatic rollback, cleanup of old snapshots |
+| 1.0.0   | Replaces `prusa-connect-update.sh` and `prusa-connect-code.sh`: start menu *Check for updates* / *Show setup code*, container menu with recommendation, progress spinner |
 
 **Installer (prusa-connect-lxc.sh)**
 

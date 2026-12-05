@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  Prusa Connect Local – Proxmox LXC installer
-#  Version: 1.4.0
+#  Version: 1.5.0
 #  Author:  JFFK (github.com/dzeykop)
-#  Repo:    https://github.com/dzeykop/proxmox-prusa-connect-lxc
+#  Fork:    https://github.com/nrahbek/proxmox-prusa-connect-lxc
 #
 #  Creates an unprivileged Debian LXC container on Proxmox VE and installs
 #  Prusa Connect Local (binary + systemd service) inside it.
 #
 #  Run on the Proxmox host as root:
-#    bash -c "$(curl -fsSL https://raw.githubusercontent.com/dzeykop/proxmox-prusa-connect-lxc/main/prusa-connect-lxc.sh)"
+#    bash prusa-connect-lxc.sh  # from a reviewed revision
 # =============================================================================
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.4.0"
+SCRIPT_VERSION="1.5.0"
 APP_NAME="Prusa Connect Local"
 GH_REPO="prusa3d/prusa-connect"
 ASSET_NAME="prusa_connect_amd64"
+# Pin both fields together, after verifying Prusa's signed SHA256SUMS.
+REL_TAG="v0.1.0-beta.3"
+ASSET_SHA256="9621f41d3a526b2ea782eb33a6a4226d8b5a3330395daf7ac6c0134225fc0c52"
 APP_DIR="/opt/prusa-connect"
 APP_USER="prusa-connect"
 APP_PORT="8080"
@@ -28,7 +31,7 @@ REC_CORES=1;   MIN_CORES=1
 REC_RAM=512;   MIN_RAM=256      # MB
 REC_DISK=8;    MIN_DISK=4       # GB (G-code files are stored here)
 
-# State flags for rollback
+# Track when Proxmox has confirmed creation
 CT_CREATED=0
 INSTALL_DONE=0
 CTID=""
@@ -84,10 +87,8 @@ cleanup() {
   rm -rf "$TMP_DIR"
   if [[ $rc -ne 0 && $CT_CREATED -eq 1 && $INSTALL_DONE -eq 0 && -n "$CTID" ]]; then
     echo
-    msg_warn "[ROLLBACK] Installation failed – removing unfinished container ${CTID}"
-    pct stop "$CTID" >/dev/null 2>&1 || true
-    pct destroy "$CTID" --purge >/dev/null 2>&1 || true
-    msg_ok "[ROLLBACK] Container ${CTID} removed"
+    msg_warn "Installation failed after creating container ${CTID}. It may still be running."
+    msg_warn "Inspect it with 'pct config ${CTID}' before deciding whether to remove it."
   fi
 }
 trap cleanup EXIT
@@ -109,8 +110,8 @@ msg_ok "Proxmox VE detected: $(pveversion | cut -d/ -f2)"
   || die "Only amd64 (Intel/AMD) Proxmox hosts are supported."
 
 msg_info "Checking internet connection..."
-curl -fsS --max-time 10 -o /dev/null https://api.github.com \
-  || die "No internet connection (api.github.com not reachable)."
+curl -fsS --max-time 10 -o /dev/null https://github.com \
+  || die "No internet connection (github.com not reachable)."
 msg_ok "Internet connection OK"
 
 whiptail --title "$TITLE" --yesno \
@@ -201,8 +202,19 @@ STORAGE_FREE=$(printf '%s\n' "${STORAGES[@]}" | awk -v s="$CT_STORAGE" '$1==s {p
 DISK=$(ask_number "Disk size" "$REC_DISK" "$MIN_DISK" "$STORAGE_FREE" "GB")
 
 # network bridge
-mapfile -t BRIDGES < <(ip -o link show type bridge | awk -F': ' '{print $2}' | grep '^vmbr' || true)
-(( ${#BRIDGES[@]} )) || die "No vmbr bridge found."
+# Use the same inventory as the Proxmox bridge selector, including OVS and SDN.
+if ! bridge_names=$(pvesh get "/nodes/$(hostname -s)/network" --type any_bridge --output-format json |
+    perl -MJSON::PP -0777 -ne 'print "$_\n" for sort map { $_->{iface} } @{decode_json($_)}'); then
+  bridge_names=""
+fi
+if [[ -z "$bridge_names" ]]; then
+  msg_warn "Proxmox returned no bridge list. Checking local Linux bridges."
+  bridge_names=$(ip -j link show type bridge | perl -MJSON::PP -0777 -ne '
+    print "$_\n" for sort grep { !/^fwbr[0-9]+i[0-9]+$/ } map { $_->{ifname} } @{decode_json($_)}') \
+    || die "Could not read the node's network bridges."
+fi
+[[ -n "$bridge_names" ]] || die "No network bridge found. Check this node's bridges and applied SDN VNets."
+mapfile -t BRIDGES <<<"$bridge_names"
 MENU=(); for b in "${BRIDGES[@]}"; do MENU+=("$b" ""); done
 BRIDGE=$(whiptail --title "$TITLE" --menu "Network bridge:" 14 60 5 "${MENU[@]}" 3>&1 1>&2 2>&3) || cancelled
 
@@ -218,6 +230,13 @@ else
   NET_CFG="name=eth0,bridge=${BRIDGE},ip=${NET_IP},gw=${NET_GW}"
 fi
 
+# Some Debian systemd services use nested namespaces. Keep the upstream default selectable.
+nesting=0
+if whiptail --title "$TITLE" --yesno \
+"Enable container nesting? Some Debian systemd services need it. It also exposes more host /proc and /sys information to the guest." 11 70; then
+  nesting=1
+fi
+
 # summary
 whiptail --title "$TITLE" --yesno \
 "Summary:\n
@@ -228,7 +247,8 @@ whiptail --title "$TITLE" --yesno \
   Disk:          ${DISK} GB on ${CT_STORAGE}
   Bridge:        ${BRIDGE}
   IP:            ${NET_IP}
-  Type:          unprivileged LXC\n
+  Type:          unprivileged LXC (nesting=${nesting})
+  Release:       ${REL_TAG}\n
 (Start at boot is asked at the end.)\n
 Create the container now?" 20 64 || cancelled
 
@@ -237,36 +257,16 @@ echo -e "${BD}${TITLE}${CL}"
 echo -e "Installing container ${CTID} (${CT_HOSTNAME}) – this takes about 1–3 minutes."
 INSTALL_START=$SECONDS
 
-# ---------- [1] find the newest release (pre-releases included) -----------------
-step "Looking up the newest ${APP_NAME} release"
-curl -fsSL "https://api.github.com/repos/${GH_REPO}/releases?per_page=10" -o "$TMP_DIR/releases.json" \
-  || die "Could not read releases from GitHub."
-# Perl with JSON::PP is always present on Proxmox (no jq needed)
-read -r REL_TAG ASSET_URL ASSET_DIGEST < <(perl -MJSON::PP -e '
-  local $/; my $r = decode_json(<STDIN>);
-  for my $rel (@$r) {
-    next if $rel->{draft};
-    for my $a (@{$rel->{assets}}) {
-      if ($a->{name} eq $ARGV[0]) {
-        print join(" ", $rel->{tag_name}, $a->{browser_download_url}, ($a->{digest} // "none")), "\n";
-        exit 0;
-      }
-    }
-  }' "$ASSET_NAME" < "$TMP_DIR/releases.json") || true
-[[ -n "${ASSET_URL:-}" ]] || die "Release file ${ASSET_NAME} not found on GitHub."
-msg_ok "Found release ${REL_TAG}"
+# ---------- [1] pinned release --------------------------------------------------
+step "Selecting ${APP_NAME} release ${REL_TAG}"
+ASSET_URL="https://github.com/${GH_REPO}/releases/download/${REL_TAG}/${ASSET_NAME}"
 
 # ---------- [2] download + verify -----------------------------------------------
 step "Downloading ${ASSET_NAME}"
-curl -fL --progress-bar "$ASSET_URL" -o "$TMP_DIR/$ASSET_NAME" || die "Download failed."
-msg_ok "Downloaded ($(du -h "$TMP_DIR/$ASSET_NAME" | cut -f1))"
-if [[ "$ASSET_DIGEST" == sha256:* ]]; then
-  echo "${ASSET_DIGEST#sha256:}  $TMP_DIR/$ASSET_NAME" | sha256sum -c --status \
-    || die "Checksum mismatch – download damaged. Nothing was installed."
-  msg_ok "Checksum verified (SHA256)"
-else
-  msg_warn "No checksum published by GitHub – verification skipped"
-fi
+curl --proto '=https' --proto-redir '=https' -fL --progress-bar "$ASSET_URL" -o "$TMP_DIR/$ASSET_NAME" || die "Download failed."
+(cd "$TMP_DIR" && printf '%s  %s\n' "$ASSET_SHA256" "$ASSET_NAME" | sha256sum --check --status) \
+  || die "Checksum mismatch for ${REL_TAG}. Installation stopped before creating the container."
+msg_ok "Pinned SHA256 checksum verified"
 
 # ---------- [3] Debian template -------------------------------------------------
 step "Preparing Debian template"
@@ -285,16 +285,16 @@ fi
 # ---------- [4] create + start container ----------------------------------------
 step "Creating and starting container ${CTID}"
 DESCRIPTION="<h3>${APP_NAME}</h3><p>Installed with proxmox-prusa-connect-lxc v${SCRIPT_VERSION}<br>Release: ${REL_TAG}<br>Web UI: port ${APP_PORT}</p><p>from JFFK</p>"
-CT_CREATED=1   # set before create, so a half-created container is also rolled back
 run_spin "Creating container" pct create "$CTID" "${TPL_STORAGE}:vztmpl/${TEMPLATE}" \
   --hostname "$CT_HOSTNAME" \
   --cores "$CORES" --memory "$RAM" --swap 256 \
   --rootfs "${CT_STORAGE}:${DISK}" \
   --net0 "$NET_CFG" \
-  --unprivileged 1 --features nesting=1 \
+  --unprivileged 1 --features "nesting=${nesting}" \
   --onboot 0 --ostype debian \
   --tags "prusa;3d-printing" \
   --description "$DESCRIPTION"
+CT_CREATED=1
 run_spin "Starting container" pct start "$CTID"
 
 MAX=60; start=$SECONDS; ONLINE=0
@@ -318,7 +318,9 @@ step "Installing ${APP_NAME} ${REL_TAG}"
 pct exec "$CTID" -- bash -c "id ${APP_USER} >/dev/null 2>&1 || useradd --system --home ${APP_DIR} --shell /usr/sbin/nologin ${APP_USER}; mkdir -p ${APP_DIR}"
 msg_ok "User '${APP_USER}' and folder ${APP_DIR} created"
 pct push "$CTID" "$TMP_DIR/$ASSET_NAME" "${APP_DIR}/prusa_connect" --perms 0755
-pct exec "$CTID" -- bash -c "echo '${REL_TAG}' > ${APP_DIR}/VERSION; chown -R ${APP_USER}:${APP_USER} ${APP_DIR}"
+printf '%s\n' "$REL_TAG" > "$TMP_DIR/VERSION"
+pct push "$CTID" "$TMP_DIR/VERSION" "${APP_DIR}/VERSION" --perms 0644
+pct exec "$CTID" -- chown -R "${APP_USER}:${APP_USER}" "$APP_DIR"
 msg_ok "Program copied into the container"
 
 cat > "$TMP_DIR/prusa-connect.service" <<EOF
@@ -335,6 +337,9 @@ ExecStart=${APP_DIR}/prusa_connect
 Restart=on-failure
 RestartSec=5
 # allows the time server on UDP port 123 (below 1024)
+NoNewPrivileges=true
+UMask=0077
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
@@ -355,7 +360,7 @@ while (( SECONDS - start < MAX )); do
   sleep 2
 done
 printf "\r\e[K"
-INSTALL_DONE=1   # from here on the container is never removed automatically
+INSTALL_DONE=1
 if (( UP )); then msg_ok "Web interface answers"; else msg_warn "Web interface did not answer within ${MAX}s"; fi
 
 # ---------- [8] read IP + setup code --------------------------------------------

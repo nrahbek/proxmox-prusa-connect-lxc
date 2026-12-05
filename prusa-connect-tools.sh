@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  Prusa Connect Local – LXC tools
-#  Version: 1.0.0
+#  Version: 1.1.0
 #  Author:  JFFK (github.com/dzeykop)
-#  Repo:    https://github.com/dzeykop/proxmox-prusa-connect-lxc
+#  Fork:    https://github.com/nrahbek/proxmox-prusa-connect-lxc
 #
 #  Start menu:
 #   1) Check for updates – compares versions, installs only after your
@@ -13,12 +13,12 @@
 #      setup code (only needed until the setup wizard is finished)
 #
 #  Run on the Proxmox host as root:
-#    bash -c "$(curl -fsSL https://raw.githubusercontent.com/dzeykop/proxmox-prusa-connect-lxc/main/prusa-connect-tools.sh)"
+#    bash prusa-connect-tools.sh  # from a reviewed revision
 # =============================================================================
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 APP_NAME="Prusa Connect Local"
 GH_REPO="prusa3d/prusa-connect"
 ASSET_NAME="prusa_connect_amd64"
@@ -247,11 +247,36 @@ show_setup_code() {
   echo "  from JFFK"
 }
 
+# Verify the exact manifest bytes with Prusa's Ed25519 key. Key source:
+# prusa3d/prusa-connect-homeassistant, custom_components/prusa_connect/const.py
+verify_release() {
+  local base_url="$1" sum
+  local -a fetch=(curl --proto '=https' --proto-redir '=https' -fsSL)
+  "${fetch[@]}" "$base_url/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" || return 1
+  "${fetch[@]}" "$base_url/SHA256SUMS.sig" -o "$TMP_DIR/SHA256SUMS.sig" || return 1
+  cat > "$TMP_DIR/release-key.pem" <<'KEY'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAa+q3iAUJBOsL/klWGowlRYcaI73uG/TEnMAEzAaszcw=
+-----END PUBLIC KEY-----
+KEY
+  perl -MJSON::PP -MMIME::Base64 -0777 -ne '
+    my $s = decode_json($_);
+    die "Unexpected release signature format\n" unless $s->{algorithm} eq "ed25519"
+      && $s->{key_id} eq "1f91502debf66a6361ff83fff0f3c024"
+      && $s->{signature} =~ /\A[A-Za-z0-9+\/]{86}==\z/;
+    print decode_base64($s->{signature});' "$TMP_DIR/SHA256SUMS.sig" > "$TMP_DIR/signature" || return 1
+  openssl pkeyutl -verify -pubin -inkey "$TMP_DIR/release-key.pem" -rawin \
+    -in "$TMP_DIR/SHA256SUMS" -sigfile "$TMP_DIR/signature" || return 1
+  sum=$(awk -v name="$ASSET_NAME" 'NF == 2 && $2 == name { print $1 }' "$TMP_DIR/SHA256SUMS")
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 1
+  (cd "$TMP_DIR" && printf '%s  %s\n' "$sum" "$ASSET_NAME" | sha256sum --check --status)
+}
+
 # =============================================================================
 #  Action 2: check for updates
 # =============================================================================
 check_updates() {
-  local cur_ver new_ver asset_url asset_digest rel_url cur_cmp new_cmp snap_try
+  local cur_ver new_ver base_url rel_url cur_cmp new_cmp snap_try
   local max start up code ip s
   local -a old_snaps
 
@@ -275,18 +300,17 @@ check_updates() {
   spin "Asking GitHub for the newest release" \
     curl -fsSL "https://api.github.com/repos/${GH_REPO}/releases?per_page=10" -o "$TMP_DIR/releases.json" \
     || die "Could not read releases from GitHub."
-  read -r new_ver asset_url asset_digest rel_url < <(perl -MJSON::PP -e '
-    local $/; my $r = decode_json(<STDIN>);
-    for my $rel (@$r) {
+  new_ver=$(perl -MJSON::PP -e '
+    local $/;
+    for my $rel (@{decode_json(<STDIN>)}) {
       next if $rel->{draft};
-      for my $a (@{$rel->{assets}}) {
-        if ($a->{name} eq $ARGV[0]) {
-          print join(" ", $rel->{tag_name}, $a->{browser_download_url}, ($a->{digest} // "none"), $rel->{html_url}), "\n";
-          exit 0;
-        }
+      if (grep { $_->{name} eq $ARGV[0] } @{$rel->{assets}}) {
+        print $rel->{tag_name}; last;
       }
-    }' "$ASSET_NAME" < "$TMP_DIR/releases.json") || true
-  [[ -n "${asset_url:-}" ]] || die "Release file ${ASSET_NAME} not found on GitHub."
+    }' "$ASSET_NAME" < "$TMP_DIR/releases.json")
+  [[ "$new_ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || die "No supported release tag found."
+  rel_url="https://github.com/${GH_REPO}/releases/tag/${new_ver}"
+  base_url="https://github.com/${GH_REPO}/releases/download/${new_ver}"
 
   echo -e "  Installed:  ${BD}${cur_ver}${CL}"
   echo -e "  Newest:     ${BD}${new_ver}${CL}"
@@ -316,14 +340,10 @@ Install the update now? (A snapshot is taken first.)" 18 72 || cancelled
 
   # ----- [2] download + verify -----
   step "Downloading ${new_ver}"
-  curl -fL --progress-bar "$asset_url" -o "$TMP_DIR/$ASSET_NAME" || die "Download failed – nothing was changed."
-  if [[ "$asset_digest" == sha256:* ]]; then
-    echo "${asset_digest#sha256:}  $TMP_DIR/$ASSET_NAME" | sha256sum -c --status \
-      || die "Checksum mismatch – download damaged. Nothing was changed."
-    msg_ok "Checksum verified (SHA256)"
-  else
-    msg_warn "No checksum published by GitHub – verification skipped"
-  fi
+  curl --proto '=https' --proto-redir '=https' -fL --progress-bar "$base_url/$ASSET_NAME" \
+    -o "$TMP_DIR/$ASSET_NAME" || die "Download failed."
+  verify_release "$base_url" || die "Release signature or binary checksum verification failed. Update stopped."
+  msg_ok "Prusa signature and binary checksum verified"
 
   # ----- [3] snapshot -----
   step "Taking a safety snapshot"
@@ -342,10 +362,14 @@ Install the update now? (A snapshot is taken first.)" 18 72 || cancelled
   step "Installing ${new_ver}"
   UPDATE_STARTED=1   # from here on any error triggers the automatic rollback
   run_spin "Stopping service" pct exec "$CTID" -- systemctl stop prusa-connect
-  pct exec "$CTID" -- bash -c "cp -a ${APP_DIR}/prusa_connect ${APP_DIR}/prusa_connect.bak; cp -a ${APP_DIR}/VERSION ${APP_DIR}/VERSION.bak 2>/dev/null || echo '${cur_ver}' > ${APP_DIR}/VERSION.bak"
+  pct exec "$CTID" -- cp -a "${APP_DIR}/prusa_connect" "${APP_DIR}/prusa_connect.bak"
+  printf '%s\n' "$cur_ver" > "$TMP_DIR/VERSION.bak"
+  pct push "$CTID" "$TMP_DIR/VERSION.bak" "${APP_DIR}/VERSION.bak" --perms 0644
   msg_ok "Old program file kept as prusa_connect.bak"
   pct push "$CTID" "$TMP_DIR/$ASSET_NAME" "${APP_DIR}/prusa_connect" --perms 0755
-  pct exec "$CTID" -- bash -c "echo '${new_ver}' > ${APP_DIR}/VERSION; chown -R ${APP_USER}:${APP_USER} ${APP_DIR}"
+  printf '%s\n' "$new_ver" > "$TMP_DIR/VERSION"
+  pct push "$CTID" "$TMP_DIR/VERSION" "${APP_DIR}/VERSION" --perms 0644
+  pct exec "$CTID" -- chown "${APP_USER}:${APP_USER}" "${APP_DIR}/prusa_connect" "${APP_DIR}/VERSION"
   msg_ok "New program file installed"
   run_spin "Starting service" pct exec "$CTID" -- systemctl start prusa-connect
 

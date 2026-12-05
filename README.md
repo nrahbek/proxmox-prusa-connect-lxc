@@ -5,23 +5,20 @@ It creates an **unprivileged Debian LXC container** and runs Prusa Connect Local
 
 ## Quick start
 
-On the Proxmox host, choose a full commit SHA from this fork that you have reviewed. Download that revision into a root-owned directory. Run these commands as root:
+Run this command as root on the Proxmox host:
 
 ```bash
-read -rp 'Reviewed 40-character commit SHA: ' revision
-[[ $revision =~ ^[0-9a-f]{40}$ ]] &&
-  install -d -m 0700 /root/prusa-connect-installer &&
-  cd /root/prusa-connect-installer &&
-  curl -fLSs "https://raw.githubusercontent.com/nrahbek/proxmox-prusa-connect-lxc/$revision/prusa-connect-lxc.sh" -o prusa-connect-lxc.sh &&
-  bash ./prusa-connect-lxc.sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/nrahbek/proxmox-prusa-connect-lxc/main/prusa-connect-lxc.sh)"
 ```
+
+The version menu highlights the newest published Prusa release with an amd64 binary, including prereleases. Press Enter to accept it, or select a specific version. The setup summary shows the selected version before the container is created.
 
 ## What the script does
 
-1. Checks: root, Proxmox host, amd64, internet connection
+1. Checks for root on an amd64 Proxmox host and reads the available versions from the official Prusa release list.
 2. Warns if a Prusa Connect container already exists (running or stopped) – you can still install a second one, e.g. for testing; it then suggests a different name like `prusa-connect-test`
 3. Asks for container ID, hostname, CPU, RAM, storage, disk, bridge, DHCP/static IP and nesting. The bridge menu uses the node’s Proxmox network inventory, including custom names such as `LAN`, Open vSwitch bridges and local SDN VNets.
-4. Downloads the pinned `v0.1.0-beta.3` amd64 binary and requires its exact SHA-256 from Prusa’s signed release manifest before creating a container. [Prusa release](https://github.com/prusa3d/prusa-connect/releases/tag/v0.1.0-beta.3)
+4. Downloads the selected amd64 binary and checks its SHA-256 against GitHub’s digest for that release asset before creating a container. [Prusa releases](https://github.com/prusa3d/prusa-connect/releases)
 5. Downloads the newest Debian template (if needed) and creates the container
 6. Installs the binary to `/opt/prusa-connect`, runs it as user `prusa-connect` via systemd
 7. Shows the web address (port 8080) and the one-time setup code
@@ -63,14 +60,10 @@ pct enter <CTID>
 
 ## Tools: updates and setup code
 
-From the same root-owned directory, download the tools script at the reviewed revision:
+Run the tools menu as root on the Proxmox host:
 
 ```bash
-read -rp 'Reviewed 40-character commit SHA: ' revision
-[[ $revision =~ ^[0-9a-f]{40}$ ]] &&
-  cd /root/prusa-connect-installer &&
-  curl -fLSs "https://raw.githubusercontent.com/nrahbek/proxmox-prusa-connect-lxc/$revision/prusa-connect-tools.sh" -o prusa-connect-tools.sh &&
-  bash ./prusa-connect-tools.sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/nrahbek/proxmox-prusa-connect-lxc/main/prusa-connect-tools.sh)"
 ```
 
 A menu at the start lets you choose:
@@ -101,8 +94,8 @@ Shows the web address and the current setup code in **green**. If the wizard is 
 
 | Message | Meaning |
 |---------|---------|
-| `No internet connection` | The Proxmox host cannot reach GitHub – check DNS/gateway |
-| `Checksum mismatch` | The file differs from the pinned release. Check the release before retrying. |
+| `Could not read Prusa releases from GitHub` | Check the host’s network connection and GitHub API rate limit |
+| `Checksum mismatch` | The file differs from the selected release asset. Check the release before retrying. |
 | `Container has no network/DNS` | Check bridge, DHCP or static IP settings |
 | `Installation failed after creating container` | The container may still be running. Inspect its ID and configuration before cleanup. |
 | `Setup code: not found` | Run the tools script and choose *Show setup code* |
@@ -120,6 +113,7 @@ Shows the web address and the current setup code in **green**. If the wizard is 
 
 | Version | Changes |
 |---------|---------|
+| 1.6.0   | Select a Prusa release at install time, with the newest compatible release preselected |
 | 1.5.0   | Supports custom bridge names and SDN VNets, pins the application, offers a nesting setting and retains failed installs for inspection |
 | 1.4.0   | Warns before installing a second Prusa Connect container (also finds stopped ones); suggests a different hostname for a test container |
 | 1.3.0   | Reliably shows IP address and setup code at the end (reads `setup_code=` from the log, always the newest one) |

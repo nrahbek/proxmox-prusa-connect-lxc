@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  Prusa Connect Local – Proxmox LXC installer
-#  Version: 1.5.0
+#  Version: 1.6.0
 #  Author:  JFFK (github.com/dzeykop)
 #  Fork:    https://github.com/nrahbek/proxmox-prusa-connect-lxc
 #
@@ -9,18 +9,15 @@
 #  Prusa Connect Local (binary + systemd service) inside it.
 #
 #  Run on the Proxmox host as root:
-#    bash prusa-connect-lxc.sh  # from a reviewed revision
+#    bash -c "$(curl -fsSL https://raw.githubusercontent.com/nrahbek/proxmox-prusa-connect-lxc/main/prusa-connect-lxc.sh)"
 # =============================================================================
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.5.0"
+SCRIPT_VERSION="1.6.0"
 APP_NAME="Prusa Connect Local"
 GH_REPO="prusa3d/prusa-connect"
 ASSET_NAME="prusa_connect_amd64"
-# Pin both fields together, after verifying Prusa's signed SHA256SUMS.
-REL_TAG="v0.1.0-beta.3"
-ASSET_SHA256="9621f41d3a526b2ea782eb33a6a4226d8b5a3330395daf7ac6c0134225fc0c52"
 APP_DIR="/opt/prusa-connect"
 APP_USER="prusa-connect"
 APP_PORT="8080"
@@ -109,14 +106,53 @@ msg_ok "Proxmox VE detected: $(pveversion | cut -d/ -f2)"
 [[ "$(dpkg --print-architecture)" == "amd64" ]] \
   || die "Only amd64 (Intel/AMD) Proxmox hosts are supported."
 
-msg_info "Checking internet connection..."
-curl -fsS --max-time 10 -o /dev/null https://github.com \
-  || die "No internet connection (github.com not reachable)."
-msg_ok "Internet connection OK"
-
 whiptail --title "$TITLE" --yesno \
 "This will create a new unprivileged LXC container with ${APP_NAME}.\n\nProceed?" 10 64 \
   || cancelled
+
+# ---------- [1] select the Prusa release ----------------------------------------
+step "Reading Prusa Connect releases from GitHub"
+page=1
+while :; do
+  curl -fsSL --dump-header "$TMP_DIR/headers" \
+    "https://api.github.com/repos/${GH_REPO}/releases?per_page=100&page=${page}" \
+    -o "$TMP_DIR/releases-${page}.json" || die "Could not read Prusa releases from GitHub."
+  grep -iq '^link:.*rel="next"' "$TMP_DIR/headers" || break
+  page=$((page + 1))
+done
+
+# Sort by publication date so a prerelease can be the newest available build.
+perl -MJSON::PP -e '
+  my $asset_name = shift;
+  local $/;
+  while (my $page = <>) {
+    for my $release (@{decode_json($page)}) {
+      next if $release->{draft};
+      my $tag = $release->{tag_name};
+      next unless $tag =~ /\A[A-Za-z0-9][A-Za-z0-9._+-]*\z/;
+      my ($asset) = grep { $_->{name} eq $asset_name } @{$release->{assets}};
+      next unless $asset;
+      print join("\t", $release->{published_at}, $tag,
+                 $release->{prerelease} ? "Prerelease" : "Release",
+                 $asset->{digest} // "missing"), "\n";
+    }
+  }' "$ASSET_NAME" "$TMP_DIR"/releases-*.json | LC_ALL=C sort -r > "$TMP_DIR/versions" \
+  || die "Could not parse the Prusa release list."
+[[ -s "$TMP_DIR/versions" ]] || die "No Prusa release contains ${ASSET_NAME}."
+
+declare -A release_digests
+MENU=()
+while IFS=$'\t' read -r published tag kind digest; do
+  [[ -v 'release_digests[$tag]' ]] && continue
+  label="${kind}  ${published%%T*}"
+  if (( ${#MENU[@]} == 0 )); then label="Newest  ${label}"; fi
+  MENU+=("$tag" "$label")
+  release_digests[$tag]=$digest
+done < "$TMP_DIR/versions"
+REL_TAG=$(whiptail --title "$TITLE" --default-item "${MENU[0]}" --menu \
+  "Which Prusa Connect version should be installed?" 17 72 8 "${MENU[@]}" 3>&1 1>&2 2>&3) || cancelled
+ASSET_DIGEST=${release_digests[$REL_TAG]}
+[[ "$ASSET_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "GitHub did not publish a SHA-256 checksum for ${REL_TAG}."
 
 # ---------- existing Prusa Connect containers? ----------------------------------
 # Running containers: look inside for the program.
@@ -257,16 +293,13 @@ echo -e "${BD}${TITLE}${CL}"
 echo -e "Installing container ${CTID} (${CT_HOSTNAME}) – this takes about 1–3 minutes."
 INSTALL_START=$SECONDS
 
-# ---------- [1] pinned release --------------------------------------------------
-step "Selecting ${APP_NAME} release ${REL_TAG}"
-ASSET_URL="https://github.com/${GH_REPO}/releases/download/${REL_TAG}/${ASSET_NAME}"
-
 # ---------- [2] download + verify -----------------------------------------------
-step "Downloading ${ASSET_NAME}"
+step "Downloading ${ASSET_NAME} ${REL_TAG}"
+ASSET_URL="https://github.com/${GH_REPO}/releases/download/${REL_TAG}/${ASSET_NAME}"
 curl --proto '=https' --proto-redir '=https' -fL --progress-bar "$ASSET_URL" -o "$TMP_DIR/$ASSET_NAME" || die "Download failed."
-(cd "$TMP_DIR" && printf '%s  %s\n' "$ASSET_SHA256" "$ASSET_NAME" | sha256sum --check --status) \
+(cd "$TMP_DIR" && printf '%s  %s\n' "${ASSET_DIGEST#sha256:}" "$ASSET_NAME" | sha256sum --check --status) \
   || die "Checksum mismatch for ${REL_TAG}. Installation stopped before creating the container."
-msg_ok "Pinned SHA256 checksum verified"
+msg_ok "SHA-256 checksum verified for ${REL_TAG}"
 
 # ---------- [3] Debian template -------------------------------------------------
 step "Preparing Debian template"

@@ -13,7 +13,7 @@
 #      setup code (only needed until the setup wizard is finished)
 #
 #  Run on the Proxmox host as root:
-#    bash prusa-connect-tools.sh  # from a reviewed revision
+#    bash -c "$(curl -fsSL https://raw.githubusercontent.com/nrahbek/proxmox-prusa-connect-lxc/main/prusa-connect-tools.sh)"
 # =============================================================================
 
 set -Eeuo pipefail
